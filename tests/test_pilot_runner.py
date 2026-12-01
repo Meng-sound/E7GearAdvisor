@@ -11,5 +11,7 @@ class RunnerControlTests(unittest.TestCase):
   runner.resume();self.assertFalse(runner.paused.is_set())
   runner.stop();self.assertTrue(runner.cancel.is_set())
   self.assertEqual([json.loads(line) for line in pipe.getvalue().splitlines()],[{'pause':True},{'pause':False},{'stop':True}])
- def test_host_time_limits_are_not_applied_to_native_engine(self):
-  self.assertIsNone(PilotRunner({},Config(mode='theater',max_seconds=30),queue.Queue(),seconds=60).seconds)
+ def test_run_limit_is_kept_for_the_native_engine(self):
+  self.assertEqual(PilotRunner({},Config(mode='theater',max_seconds=30),queue.Queue(),seconds=1800).seconds,1800)
+ def test_no_run_limit_by_default(self):
+  self.assertIsNone(PilotRunner({},Config(mode='theater'),queue.Queue()).seconds)

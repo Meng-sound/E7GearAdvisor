@@ -11,6 +11,8 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 
 def client_image(hwnd, expected_pid, expected_title):
@@ -179,9 +181,40 @@ def device_image(target):
     picture.info['capture_backend']=f"{target.get('emulator') or '模拟器'}原生取图（支持遮挡/最小化）"
     return picture
 
-def capture_client(hwnd,pid,title,mode='auto',process=''):
+def bounded_call(function, seconds, message):
+    """Run a blocking capture backend under a hard deadline.
+
+    PrintWindow has no timeout variant and can block a game's render thread
+    forever. The call is therefore abandoned on a daemon thread; the worker is
+    short-lived, so the stuck thread disappears with the process and the
+    caller gets a real error instead of a six-second timeout.
+    """
+    outcome = {}
+    def work():
+        try:
+            outcome['value'] = function()
+        except BaseException as error:
+            outcome['error'] = error
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    thread.join(max(.1, seconds))
+    if thread.is_alive():
+        raise RuntimeError(message)
+    if 'error' in outcome:
+        raise outcome['error']
+    return outcome['value']
+
+def capture_client(hwnd,pid,title,mode='auto',process='',budget=None):
     if mode not in ('auto','background','visible'):raise ValueError('未知取图模式')
     import emulator
+    deadline=time.monotonic()+budget if budget else None
+    def left(cap):
+        return cap if deadline is None else max(0.0,min(cap,deadline-time.monotonic()))
+    def stage(function,cap,message):
+        if deadline is None:return function()
+        limit=left(cap)
+        if limit<=.15:raise RuntimeError(message)
+        return bounded_call(function,limit,message)
     target={'hwnd':hwnd,'pid':pid,'title':title,'process':process}
     info=emulator.identify(title,'',process)
     emulated=bool(info and info['kind']=='emulator')
@@ -197,18 +230,21 @@ def capture_client(hwnd,pid,title,mode='auto',process=''):
                 if mode=='background':raise
         try:
             from graphics_capture import capture
-            return finish(capture(hwnd,pid,title))
+            return finish(stage(lambda:capture(hwnd,pid,title,timeout=left(2.5)),2.8,
+                                'Windows 图形捕获超时，已跳过；请确认游戏窗口未最小化'))
         except (ImportError,OSError,RuntimeError,ValueError):pass
-        try:return finish(client_image(hwnd,pid,title))
+        try:return finish(stage(lambda:client_image(hwnd,pid,title),2.2,'PrintWindow 无响应，已跳过兼容取图'))
         except RuntimeError:
             if mode=='background' and not emulated:raise
         if emulated:
             try:return device_image(target)
             except (ImportError,OSError,RuntimeError) as error:
                 if mode=='background':raise
-    return finish(visible_client_image(hwnd,pid,title))
+    if deadline is not None and left(1.5)<=.15:
+        raise RuntimeError('后台取图超时：所有取图方式都未在时限内完成；请把游戏窗口完整露出后重试')
+    return finish(stage(lambda:visible_client_image(hwnd,pid,title),1.5,'兼容取图超时'))
 
-def capture_game_window(window, timeout=6):
+def capture_game_window(window, timeout=8):
     """Capture only a user-selected known game window in a bounded worker."""
     import emulator
     process=window.get('process') or ''
@@ -220,9 +256,11 @@ def capture_game_window(window, timeout=6):
     with tempfile.TemporaryDirectory(prefix='e7-window-') as directory:
         target = Path(directory)/'frame.png'
         try:
-            # argv: mode hwnd pid title out.png [process]
+            # argv: mode hwnd pid title out.png [process] [budget_seconds]
+            budget = max(2.0, timeout - 2.0)
             result = subprocess.run([sys.executable, '-B', str(Path(__file__).resolve()),window.get('capture_mode','auto'),
-                                     str(window['hwnd']), str(window['pid']), window['title'], str(target), process],
+                                     str(window['hwnd']), str(window['pid']), window['title'], str(target), process,
+                                     f'{budget:.2f}'],
                                     capture_output=True, text=True, encoding='utf8', errors='replace',
                                     timeout=timeout, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         except subprocess.TimeoutExpired:
@@ -243,7 +281,8 @@ if __name__ == '__main__':
                 ctypes.windll.user32.SetProcessDPIAware()
         from PIL.PngImagePlugin import PngInfo
         process=sys.argv[6] if len(sys.argv)>6 else ''
-        picture=capture_client(int(sys.argv[2]),int(sys.argv[3]),sys.argv[4],sys.argv[1],process)
+        budget=float(sys.argv[7]) if len(sys.argv)>7 else None
+        picture=capture_client(int(sys.argv[2]),int(sys.argv[3]),sys.argv[4],sys.argv[1],process,budget)
         metadata=PngInfo();metadata.add_text('capture_backend',picture.info.get('capture_backend','窗口取图'))
         picture.save(sys.argv[5],pnginfo=metadata)
     except Exception as error:

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from task_replay import MODES
 from ui_theme import BG,MUTED,FONT
 import pilot_settings
+import run_limit
 
 class NativeTaskWindow(tk.Toplevel):
  def __init__(self,app,mode):
@@ -33,25 +34,29 @@ class NativeTaskWindow(tk.Toplevel):
    var=tk.StringVar(value=str(self.settings.get(key,default)));self.vars[key]=var;ttk.Entry(row,textvariable=var,width=16).pack(side='left')
   if self.current_mode=='shop':
    number('stop_skystones','天空石停止线',2000);number('shop_stop_gold','金币停止线',1000000)
+   number('shop_run_minutes','运行时长上限（分钟）',0)
    row=ttk.Frame(self.form);row.pack(fill='x',pady=4);ttk.Label(row,text='停止条件',width=20).pack(side='left')
    var=tk.StringVar(value=self.settings.get('shop_stop_mode','sky'));self.vars['shop_stop_mode']=var
    for label,value in [('天空石','sky'),('金币','gold'),('任一','either')]:ttk.Radiobutton(row,text=label,value=value,variable=var).pack(side='left',padx=5)
    for key,label in [('gear_auto_buy','自动购买85级传说红装'),('gear_cond_score27','装备分数 ≥ 27'),('gear_cond_speed3','速度 ≥ 3'),('gear_cond_combo','同时有暴击、暴伤、速度')]:
     var=tk.BooleanVar(value=bool(self.settings.get(key,False)));self.vars[key]=var;ttk.Checkbutton(self.form,text=label,variable=var).pack(anchor='w',pady=2)
-   ttk.Label(self.form,text='自动扫描货架、购买书签，按所选条件筛选红装。',foreground=MUTED).pack(anchor='w',pady=5)
+   ttk.Label(self.form,text='自动扫描货架、购买书签，按所选条件筛选红装。运行时长上限 0 = 不限，到点自动停止。',foreground=MUTED,wraplength=600).pack(anchor='w',pady=5)
   elif self.current_mode=='theater':
    number('theater_keep_gold','买票后保留金币',1000000)
    ttk.Label(self.form,text=f"剧场门票：{self.settings.get('theater_ticket_cost',500000):,}金币 / 张",foreground=MUTED).pack(anchor='w',pady=8)
   else:
    self.vars['combat_mode']=tk.StringVar(value='auto')
+   number('story_run_minutes','运行时长上限（分钟）',0)
    repeat=tk.BooleanVar(value=self.settings.get('story_repeat_stage') is True)
    self.vars['story_repeat_stage']=repeat
    ttk.Checkbutton(self.form,text='重新进行（刷同一关）',variable=repeat).pack(anchor='w',pady=4)
-   ttk.Label(self.form,text='使用游戏内 AUTO。开启「重新进行」后，识别到结算页按钮就继续刷当前关卡。',foreground=MUTED).pack(anchor='w',pady=6)
+   ttk.Label(self.form,text='使用游戏内 AUTO。开启「重新进行」后，识别到结算页按钮就继续刷当前关卡。运行时长上限 0 = 不限，到点自动停止。',foreground=MUTED,wraplength=600).pack(anchor='w',pady=6)
  def save(self):
   for key,var in self.vars.items():
    value=var.get()
-   if key in ('stop_skystones','shop_stop_gold','theater_keep_gold'):
+   if key in ('shop_run_minutes','story_run_minutes'):
+    value=run_limit.minutes(value)
+   elif key in ('stop_skystones','shop_stop_gold','theater_keep_gold'):
     value=int(value)
     if value<0:raise ValueError('数值不能为负数')
    self.settings[key]=value
@@ -86,8 +91,9 @@ class NativeTaskWindow(tk.Toplevel):
     index=choice-1
    target=dict(windows[index],capture_mode='auto')
    if target['minimized']:raise ValueError('请还原游戏窗口')
-   self.live_runner=PilotRunner(target,SimpleNamespace(mode=self.current_mode),self.events,user_dir=self.app.user_dir)
-   self.live_runner.start();self.note.set('正在启动任务…');self.poll()
+   limit=run_limit.minutes(self.settings.get(self.current_mode+'_run_minutes',0))
+   self.live_runner=PilotRunner(target,SimpleNamespace(mode=self.current_mode),self.events,seconds=run_limit.seconds(limit),user_dir=self.app.user_dir)
+   self.live_runner.start();self.note.set(f'正在启动任务…本次运行上限：{run_limit.describe(limit)}。');self.poll()
   except (ValueError,OSError) as error:self.note.set(str(error))
  def poll(self):
   self.poll_job=None

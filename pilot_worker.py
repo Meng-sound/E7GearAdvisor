@@ -41,6 +41,8 @@ def run(request,check_only=False):
  from window_input import WindowInput
  from emulator import identify,content_rect
  config=request['config'];target=request['target'];state={'stop':False,'pause':False,'actions':0,'held':None,'epoch':0};bots=[]
+ import run_limit
+ limit_seconds=int(config.get('run_seconds') or 0);started=time.monotonic()
  # Android emulators (国服) ignore Win32 mouse messages: touches go through the
  # emulator's native interface / ADB and the frame is the phone screen only.
  emulated=bool((identify(target.get('title'),target.get('class_name'),target.get('process')) or {}).get('kind')=='emulator')
@@ -75,12 +77,18 @@ def run(request,check_only=False):
     # Taps are atomic, so there is no held button left to release.
     if not emulated:original_post(target['hwnd'],0x202,0,state['held'])
    finally:state['held']=None
+ def timed_out():
+  return bool(limit_seconds) and run_limit.expired(started,limit_seconds)
+ def limit_message():
+  return f'达到运行时长上限（{limit_seconds//60} 分钟），自动停止'
  def guard():
   if state['stop']:raise TaskStopped()
+  if timed_out():raise TaskStopped(limit_message())
   if ctypes.windll.user32.GetAsyncKeyState(0x79)&0x8000:raise TaskStopped()
   while state['pause']:
    release()
    if state['stop'] or ctypes.windll.user32.GetAsyncKeyState(0x79)&0x8000:raise TaskStopped()
+   if timed_out():raise TaskStopped(limit_message())
    time.sleep(.05)
  def touch(msg,wparam,lparam):
   """Translate Win32 mouse traffic into emulator touches."""
@@ -209,7 +217,7 @@ def run(request,check_only=False):
    bot.story_hold_ms=tuple(float(value)/1000 for value in settings.get('theater_story_hold_ms',[60,80]))
    if settings.get('theater_poll_ms'):bot.poll_ms=float(settings['theater_poll_ms'])/1000
   bots.append(bot)
-  print('任务已启动；后台取图与操作，不抢鼠标；F8暂停/继续，F10停止。',flush=True)
+  print(f'任务已启动；后台取图与操作，不抢鼠标；F8暂停/继续，F10停止；运行上限 {run_limit.describe(limit_seconds//60 if limit_seconds else 0)}。',flush=True)
   while True:
    guard()
    if not bot.poll_hotkeys():break

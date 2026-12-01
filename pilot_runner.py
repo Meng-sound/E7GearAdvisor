@@ -6,7 +6,7 @@ from pathlib import Path
 class PilotRunner:
  def __init__(self,target,config,events,seconds=None,user_dir=None):
   self.target=target;self.config=config;self.events=events
-  self.seconds=None
+  self.seconds=seconds
   self.user_dir=str(user_dir or Path(__file__).parent/'userdata')
   self.cancel=threading.Event();self.paused=threading.Event();self.thread=None;self.process=None;self.status='idle';self.lock=threading.Lock()
  def emit(self,event,**values):self.events.put(dict(event=event,**values))
@@ -31,7 +31,7 @@ class PilotRunner:
     if error:raise RuntimeError(error)
    with tempfile.TemporaryDirectory(prefix='e7-pilot-') as folder:
     from pilot_settings import load
-    request=Path(folder)/'request.json';request.write_text(json.dumps(dict(target=self.target,config={'mode':self.config.mode},input_backend=emulator.DEFAULT_INPUT,source_settings=load(self.user_dir),user_dir=self.user_dir),ensure_ascii=False),'utf8')
+    request=Path(folder)/'request.json';request.write_text(json.dumps(dict(target=self.target,config={'mode':self.config.mode,'run_seconds':int(self.seconds or 0)},input_backend=emulator.DEFAULT_INPUT,source_settings=load(self.user_dir),user_dir=self.user_dir),ensure_ascii=False),'utf8')
     python=Path(sys.executable).with_name('python.exe')
     if not python.is_file():python=Path(sys.executable)
     environment=dict(os.environ,PYTHONIOENCODING='utf-8',PYTHONUTF8='1')

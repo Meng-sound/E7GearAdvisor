@@ -37,7 +37,7 @@ class StreamCapture:
 
 def serve(target,directory):
  sys.path.insert(0,str(Path(__file__).parent/'neural'))
- from windows_capture import WindowsCapture
+ from capture_platform import create_session
  from PIL import Image,ImageStat
  import emulator
  # MuMu's device frame is native resolution, so a small/scaled/covered window no
@@ -74,7 +74,7 @@ def serve(target,directory):
   if dwm.DwmGetWindowAttribute(hwnd,9,ctypes.byref(extended),ctypes.sizeof(extended))!=0:extended=rect
   return (client.right,client.bottom,origin.x,origin.y),[(rect.left,rect.top,rect.right,rect.bottom),(extended.left,extended.top,extended.right,extended.bottom)]
  initial,_=bounds();condition=threading.Condition();latest=[None];generation=[0];closed=[False];updated=[0.0]
- session=WindowsCapture(cursor_capture=False,draw_border=False,minimum_update_interval=target.get('capture_interval_ms',80),window_hwnd=target['hwnd'])
+ session=create_session(target['hwnd'],minimum_update_interval=target.get('capture_interval_ms',80))
  @session.event
  def on_frame_arrived(frame,control):
   with condition:latest[0]=frame.frame_buffer[:,:,:3][:,:,::-1].copy();generation[0]+=1;updated[0]=time.monotonic();condition.notify_all()

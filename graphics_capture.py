@@ -25,9 +25,9 @@ def capture(hwnd,pid,title,timeout=2.5):
   return (rect.left,rect.top,rect.right,rect.bottom),(bounds.left,bounds.top,bounds.right,bounds.bottom),(origin.x,origin.y,client.right,client.bottom)
  before=geometry()
  sys.path.insert(0,str(Path(__file__).parent/'neural'))
- from windows_capture import WindowsCapture
+ from capture_platform import create_session
  ready=threading.Event();frames=[];errors=[]
- session=WindowsCapture(cursor_capture=False,draw_border=False,window_hwnd=hwnd)
+ session=create_session(hwnd)
  @session.event
  def on_frame_arrived(frame,control):
   try:
