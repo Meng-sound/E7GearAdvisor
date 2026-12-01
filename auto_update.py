@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -150,104 +151,209 @@ def stage(release, directory, progress=lambda done, total: None, asset=None):
     return {'kind': 'zip', 'path': scratch}
 
 
-def _ps_string(value):
-    return "'" + str(value).replace("'", "''") + "'"
+def helper_log():
+    """Where the detached swap helper records what it did."""
+    return Path(os.environ.get('LOCALAPPDATA') or tempfile.gettempdir()) / 'E7GearAdvisor' / 'update.log'
 
 
-def write_helper(script, payload, process_id, restart, extra_cleanup=()):
-    """A detached PowerShell script that finishes the swap after we exit.
+def _bat_value(value):
+    """Quote-sensitive value for a batch ``set`` line."""
+    return str(value).replace('%', '%%')
 
-    It always writes %LOCALAPPDATA%\\E7GearAdvisor\\update.log and always tries to
-    start the app again, so a failed swap can never leave the user with "the
-    window closed and nothing happened".
+
+def _exe_helper_source(target, new, log, process_id, run_id):
+    """A standalone Python helper for the single-file install.
+
+    PowerShell with DETACHED_PROCESS exits before running the script on some
+    machines, and Start-Process can hang. The bundled Python runtime is already
+    present and survives the parent (CREATE_NO_WINDOW, no job object), so the
+    EXE swap is done in Python: wait for the app PID, replace, restart, roll back.
     """
-    log = Path(os.environ.get('LOCALAPPDATA') or tempfile.gettempdir()) / 'E7GearAdvisor' / 'update.log'
-    workdir = str(Path(restart[0]).parent) if payload['kind'] == 'exe' else str(install_dir())
-    start = ('Start-Process -FilePath ' + _ps_string(restart[0]) +
-             (' -ArgumentList ' + _ps_string(restart[1]) if len(restart) > 1 else '') +
-             ' -WorkingDirectory ' + _ps_string(workdir))
-    lines = [
-        "$ErrorActionPreference = 'Stop'",
-        f"$log = {_ps_string(log)}",
-        'New-Item -ItemType Directory -Force -Path (Split-Path -Parent $log) | Out-Null',
-        "function Log($m) { Add-Content -LiteralPath $log -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '  ' + $m) -ErrorAction SilentlyContinue }",
-        'Log "==== update helper started ===="',
-        # $pid is a read-only automatic variable in PowerShell; never assigning to it.
-        f"$targetPid = {int(process_id)}",
-        'while (Get-Process -Id $targetPid -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 400 }',
-        'Start-Sleep -Milliseconds 400',
-        'Log "app exited"',
-    ]
+    return f'''import ctypes, os, shutil, subprocess, time
+
+TARGET = {str(target)!r}
+NEW = {str(new)!r}
+LOG = {str(log)!r}
+PID = {int(process_id)}
+RUN = {str(run_id)!r}
+
+
+def log(text):
+    try:
+        with open(LOG, 'a', encoding='utf-8') as stream:
+            stream.write(time.strftime('%Y-%m-%d %H:%M:%S') + '  ' + text + '\\n')
+    except OSError:
+        pass
+
+
+def wait_for(pid):
+    kernel = ctypes.windll.kernel32
+    kernel.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    handle = kernel.OpenProcess(0x00100000, False, pid)
+    if not handle:
+        return
+    try:
+        kernel.WaitForSingleObject(handle, 120000)
+    finally:
+        kernel.CloseHandle(handle)
+
+
+try:
+    os.makedirs(os.path.dirname(LOG), exist_ok=True)
+except OSError:
+    pass
+log('==== update helper started ' + RUN + ' ====')
+wait_for(PID)
+time.sleep(0.4)
+log('app exited')
+
+old = TARGET + '.old'
+try:
+    if os.path.exists(old):
+        os.remove(old)
+    shutil.move(TARGET, old)
+    try:
+        shutil.move(NEW, TARGET)
+    except Exception:
+        shutil.move(old, TARGET)
+        raise
+    log('exe replaced')
+except Exception as error:
+    log('replace failed: ' + repr(error))
+    try:
+        if os.path.exists(old) and not os.path.exists(TARGET):
+            shutil.move(old, TARGET)
+            log('rolled back to the old exe')
+    except Exception as rollback:
+        log('rollback failed: ' + repr(rollback))
+
+try:
+    subprocess.Popen([TARGET], cwd=os.path.dirname(TARGET) or None, close_fds=True,
+                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    log('restarted')
+except Exception as error:
+    log('restart failed: ' + repr(error))
+    try:
+        if os.path.exists(old):
+            subprocess.Popen([old], cwd=os.path.dirname(old) or None, close_fds=True,
+                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            log('started old exe')
+    except Exception as fallback:
+        log('old start failed: ' + repr(fallback))
+
+time.sleep(2)
+for path in (old, NEW):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+try:
+    os.remove(__file__)
+except OSError:
+    pass
+'''
+
+
+def write_exe_helper(script, target, new, process_id, run_id=''):
+    script.write_text(_exe_helper_source(target, new, helper_log(), process_id, run_id), 'utf8')
+
+
+def _folder_helper_text(target, source, restart, process_id, run_id):
+    """Batch helper for a portable folder: wait, robocopy, start.
+
+    cmd.exe has no execution-policy or detached-process problems, and
+    robocopy already runs outside the process whose runtime files it replaces.
+    """
+    log = helper_log()
+    start = 'start "" ' + subprocess.list2cmdline([str(item) for item in restart])
+    start = start.replace('%', '%%')
+    return '\r\n'.join([
+        '@echo off',
+        'setlocal EnableExtensions',
+        'set "LOG=' + _bat_value(log) + '"',
+        'set "TARGET=' + _bat_value(target) + '"',
+        'set "SOURCE=' + _bat_value(source) + '"',
+        'echo %DATE% %TIME%  helper started ' + run_id + '>>"%LOG%"',
+        'set /a tries=0',
+        ':wait',
+        'tasklist /FI "PID eq ' + str(int(process_id)) + '" /NH 2>nul | find /I "' + str(int(process_id)) + '" >nul',
+        'if errorlevel 1 goto swap',
+        'set /a tries+=1',
+        'if %tries% GEQ 300 goto swap',
+        'ping -n 2 127.0.0.1 >nul',
+        'goto wait',
+        ':swap',
+        'robocopy "%SOURCE%" "%TARGET%" /E /IS /XD "%TARGET%\\userdata" /R:1 /W:1 /NFL /NDL /NJH /NJS >>"%LOG%" 2>&1',
+        'echo robocopy exit %ERRORLEVEL%>>"%LOG%"',
+        start + '>>"%LOG%" 2>&1',
+        'echo restarted>>"%LOG%"',
+        'rmdir /S /Q "%SOURCE%" 2>nul',
+        'del /F /Q "%~f0" 2>nul',
+        '',
+    ])
+
+
+def write_folder_helper(script, target, source, restart, process_id, run_id=''):
+    text = _folder_helper_text(target, source, restart, process_id, run_id)
+    try:
+        script.write_text(text, encoding='mbcs', newline='')
+    except UnicodeEncodeError:
+        script.write_text('@chcp 65001>nul\r\n' + text, encoding='utf8', newline='')
+
+
+def write_helper(script, payload, process_id, restart, extra_cleanup=(), run_id=''):
+    """Write the helper for the install shape; ``extra_cleanup`` is unused."""
     if payload['kind'] == 'exe':
-        lines += [
-            f"$target = {_ps_string(payload['target'])}",
-            f"$new = {_ps_string(payload['new'])}",
-            f"$old = $target + '.old'",
-            'try {',
-            '  if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }',
-            '  Move-Item -LiteralPath $target -Destination $old -Force',
-            '  try { Move-Item -LiteralPath $new -Destination $target -Force }',
-            '  catch { Move-Item -LiteralPath $old -Destination $target -Force; throw }',
-            '  Log "exe replaced"',
-            '} catch {',
-            '  Log ("replace failed: " + $_.Exception.Message)',
-            '  if ((Test-Path -LiteralPath $old) -and -not (Test-Path -LiteralPath $target)) {',
-            '    Move-Item -LiteralPath $old -Destination $target -Force; Log "rolled back to the old exe"',
-            '  }',
-            '}',
-        ]
+        write_exe_helper(script, payload['target'], payload['new'], process_id, run_id)
     else:
-        lines += [
-            f"$source = {_ps_string(payload['source'])}",
-            f"$target = {_ps_string(payload['target'])}",
-            'try {',
-            '  # /IS force-copies same-name files; /XD keeps the user profile inside the app folder.',
-            '  robocopy $source $target /E /IS /XD (Join-Path $target "userdata") /R:1 /W:1 /NFL /NDL /NJH /NJS | Out-Null',
-            '  Log ("files copied, robocopy exit " + $LASTEXITCODE)',
-            '} catch {',
-            '  Log ("copy failed: " + $_.Exception.Message)',
-            '}',
-        ]
-    lines += [start, 'Log "restarted"']
-    if payload['kind'] == 'exe':
-        # Give the new EXE a moment to start, then drop the rollback copy.
-        lines += ['Start-Sleep -Seconds 2',
-                  'Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue']
-    for item in [payload.get('new'), payload.get('source'), *extra_cleanup]:
-        if item:
-            lines.append(f"Remove-Item -LiteralPath {_ps_string(item)} -Recurse -Force -ErrorAction SilentlyContinue")
-    lines.append(f"Remove-Item -LiteralPath {_ps_string(script)} -Force -ErrorAction SilentlyContinue")
-    script.write_text('\r\n'.join(lines) + '\r\n', encoding='utf-8-sig')
+        write_folder_helper(script, payload['target'], payload['source'], restart, process_id, run_id)
 
 
 def apply(staged, plan_entry, process_id=None):
-    """Finish the update and restart; the caller must exit right afterwards."""
+    """Start the swap helper and wait until it proves it is running.
+
+    The app must only exit after the helper logged its start marker; otherwise a
+    broken helper would close the window and leave the old version in place.
+    """
     if not plan_entry.get('supported'):
         raise RuntimeError(plan_entry.get('reason') or '当前安装方式不支持自动更新')
     if staged.get('kind') != plan_entry.get('kind'):
         raise RuntimeError('下载到的文件与安装方式不匹配，已取消更新（未改动任何文件）')
     process_id = os.getpid() if process_id is None else process_id
+    run_id = os.urandom(5).hex()
     directory = Path(tempfile.mkdtemp(prefix='e7-update-'))
-    script = directory / 'apply-update.ps1'
-    if staged['kind'] == 'exe':
-        payload = {'kind': 'exe', 'target': plan_entry['target'], 'new': str(staged['path'])}
-    else:
-        payload = {'kind': 'zip', 'target': plan_entry['target'], 'source': str(staged['path'])}
-    write_helper(script, payload, process_id, restart_command())
-    flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) | 0x00000008  # DETACHED_PROCESS
-    subprocess.Popen(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(script)],
-                     cwd=str(directory), creationflags=flags, close_fds=True)
-    return script
-
-
-def read_config(app):
+    log = helper_log()
     try:
-        value = json.loads((app.user_dir / 'software-update.json').read_text('utf8'))
-        return value if isinstance(value, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def write_config(app, config):
-    (app.user_dir / 'software-update.json').write_text(
-        json.dumps(config, ensure_ascii=False, indent=2), 'utf8')
+        log.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    if staged['kind'] == 'exe':
+        script = directory / 'apply-update.py'
+        payload = {'kind': 'exe', 'target': plan_entry['target'], 'new': str(staged['path'])}
+        restart = []
+        command = [sys.executable, '-B', str(script)]
+    else:
+        script = directory / 'apply-update.cmd'
+        payload = {'kind': 'zip', 'target': plan_entry['target'], 'source': str(staged['path'])}
+        restart = restart_command()
+        command = ['cmd', '/c', str(script)]
+    write_helper(script, payload, process_id, restart, run_id=run_id)
+    flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    process = subprocess.Popen(command, cwd=str(directory), creationflags=flags, close_fds=True)
+    marker = 'helper started ' + run_id
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            break
+        try:
+            if marker in log.read_text('utf8', errors='replace'):
+                return script
+        except OSError:
+            pass
+        time.sleep(.1)
+    if process.poll() is None:
+        process.kill()
+    raise RuntimeError('更新助手未能启动，已取消更新（未改动任何文件）。请查看 ' + str(log))

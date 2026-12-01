@@ -1,9 +1,11 @@
 """In-place updater: install shape, prompt policy, staging and the swap helper."""
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import auto_update
@@ -64,8 +66,6 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(plan['kind'], 'exe')
 
     def test_single_picks_the_exe_not_the_zip(self):
-        # The Release prefers the ZIP for portable users; a packed install must
-        # still download the EXE, otherwise the swap targets a .exe with a folder.
         with patch('auto_update.install_mode', return_value='single'), \
                 patch('auto_update.launcher_exe', return_value=Path('C:/apps/E7GearAdvisor.exe')):
             plan = auto_update.plan(RELEASE)
@@ -131,62 +131,146 @@ class StagingTests(unittest.TestCase):
             self.assertEqual((staged['kind'], staged['path']), ('exe', payload))
 
 
-class HelperScriptTests(unittest.TestCase):
-    def test_exe_swap_keeps_a_rollback_copy(self):
-        with tempfile.TemporaryDirectory() as folder:
-            script = Path(folder) / 'apply.ps1'
-            auto_update.write_helper(
-                script,
-                {'kind': 'exe', 'target': r"C:\Program Files\E7\E7GearAdvisor.exe",
-                 'new': r"C:\Temp\new.exe"},
-                1234, [r"C:\Program Files\E7\E7GearAdvisor.exe"])
-            text = script.read_text('utf-8-sig')
-        self.assertIn("$targetPid = 1234", text)
-        self.assertIn("Move-Item -LiteralPath $target -Destination $old -Force", text)
-        self.assertIn('catch { Move-Item -LiteralPath $old -Destination $target -Force; throw }', text)
-        self.assertIn("Start-Process -FilePath 'C:\\Program Files\\E7\\E7GearAdvisor.exe'", text)
+class ExeHelperTests(unittest.TestCase):
+    def make(self, folder, run_id='run123'):
+        script = Path(folder) / 'apply-update.py'
+        with patch.dict(os.environ, {'LOCALAPPDATA': folder}):
+            auto_update.write_exe_helper(script, r'C:\apps\E7GearAdvisor.exe',
+                                         r'C:\temp\new.exe', 4321, run_id)
+        return script.read_text('utf8')
 
-    def test_folder_copy_protects_userdata(self):
+    def test_waits_for_the_app_and_replaces_with_rollback(self):
         with tempfile.TemporaryDirectory() as folder:
-            script = Path(folder) / 'apply.ps1'
-            auto_update.write_helper(
-                script, {'kind': 'zip', 'target': r"C:\game\E7GearAdvisor",
-                         'source': r"C:\Temp\unpacked"},
-                7, [r"C:\game\E7GearAdvisor\装备强化计算器.exe"])
-            text = script.read_text('utf-8-sig')
-        self.assertIn('robocopy $source $target /E', text)
-        self.assertIn('/XD (Join-Path $target "userdata")', text)
-        self.assertIn("'C:\\game\\E7GearAdvisor\\装备强化计算器.exe'", text)
+            text = self.make(folder)
+        self.assertIn("TARGET = 'C:\\\\apps\\\\E7GearAdvisor.exe'", text)
+        self.assertIn("NEW = 'C:\\\\temp\\\\new.exe'", text)
+        self.assertIn('PID = 4321', text)
+        self.assertIn('helper started', text)
+        self.assertIn('run123', text)
+        self.assertIn('WaitForSingleObject', text)
+        self.assertIn('shutil.move(TARGET, old)', text)
+        self.assertIn('shutil.move(NEW, TARGET)', text)
+        self.assertIn("log('exe replaced')", text)
+        self.assertIn("log('rolled back to the old exe')", text)
+        self.assertIn("log('restarted')", text)
+        self.assertIn('subprocess.Popen([TARGET]', text)
 
-    def test_quotes_in_paths_are_escaped(self):
+    def test_restart_failure_falls_back_to_the_old_exe(self):
         with tempfile.TemporaryDirectory() as folder:
-            script = Path(folder) / 'apply.ps1'
-            auto_update.write_helper(script, {'kind': 'exe', 'target': "C:/it's/here.exe",
-                                              'new': 'C:/n.exe'}, 1, ['C:/it\'s/here.exe'])
-            text = script.read_text('utf-8-sig')
-        self.assertIn("'C:/it''s/here.exe'", text)
+            text = self.make(folder)
+        self.assertIn("log('restart failed: '", text)
+        self.assertIn("log('started old exe')", text)
+
+
+class FolderHelperTests(unittest.TestCase):
+    def text(self, folder, restart=None):
+        restart = restart or [r'C:\game\E7GearAdvisor\装备强化计算器.exe']
+        with patch.dict(os.environ, {'LOCALAPPDATA': folder}):
+            return auto_update._folder_helper_text(r'C:\game\E7GearAdvisor',
+                                                   r'C:\temp\unpacked', restart, 7, 'run9')
+
+    def test_copies_with_robocopy_and_protects_userdata(self):
+        with tempfile.TemporaryDirectory() as folder:
+            text = self.text(folder)
+        self.assertIn('robocopy "%SOURCE%" "%TARGET%" /E', text)
+        self.assertIn('/XD "%TARGET%\\userdata"', text)
+        self.assertIn('start ""', text)
+        self.assertIn('装备强化计算器', text)
+        self.assertIn('helper started run9', text)
+        self.assertIn('tasklist /FI "PID eq 7"', text)
+
+    def test_percent_in_a_path_is_escaped_for_batch(self):
+        with tempfile.TemporaryDirectory() as folder:
+            text = self.text(folder)
+        self.assertIn('set "TARGET=C:\\game\\E7GearAdvisor"', text)
+        escaped = auto_update._folder_helper_text(r'C:\100%\game', r'C:\temp', ['C:\\a%b.exe'], 1, 'r')
+        self.assertIn('C:\\100%%\\game', escaped)
+        self.assertIn('C:\\a%%b.exe', escaped)
+
+    def test_batch_file_is_written_in_the_console_codepage(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'apply-update.cmd'
+            with patch.dict(os.environ, {'LOCALAPPDATA': folder}):
+                auto_update.write_folder_helper(path, r'C:\game', r'C:\temp\unpacked',
+                                                [r'C:\game\E7GearAdvisor.exe'], 1, 'r')
+            text = path.read_text('mbcs')
+        self.assertIn('@echo off', text)
+        self.assertIn('robocopy', text)
+
+
+class FakeProcess:
+    def __init__(self, running=True):
+        self.running = running
+        self.killed = False
+        self.returncode = None if running else 1
+
+    def poll(self):
+        return None if self.running else self.returncode
+
+    def kill(self):
+        self.killed = True
+        self.running = False
 
 
 class ApplyTests(unittest.TestCase):
-    def test_apply_starts_a_detached_helper_and_returns_its_script(self):
+    def helper(self, folder, run_id='0000000000'):
+        def fake_popen(command, **kwargs):
+            log = auto_update.helper_log()
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text('2026-01-01 00:00:00  helper started ' + run_id + '\n', 'utf8')
+            return FakeProcess()
+        return fake_popen
+
+    def test_exe_update_starts_a_python_helper_without_detached_process(self):
         with tempfile.TemporaryDirectory() as folder:
             staged = {'kind': 'exe', 'path': Path(folder) / 'new.exe'}
             staged['path'].write_bytes(b'MZ')
-            with patch('auto_update.restart_command', return_value=[r"C:\app\E7GearAdvisor.exe"]), \
-                    patch('auto_update.subprocess.Popen') as popen:
+            with patch.dict(os.environ, {'LOCALAPPDATA': folder}), \
+                    patch('auto_update.os.urandom', return_value=b'\x00' * 5), \
+                    patch('auto_update.subprocess.Popen', side_effect=self.helper(folder)) as popen:
                 script = auto_update.apply(staged, {'supported': True, 'kind': 'exe',
-                                                    'target': r"C:\app\E7GearAdvisor.exe"})
+                                                    'target': r'C:\apps\E7GearAdvisor.exe'})
+            self.assertEqual(script.suffix, '.py')
             self.assertTrue(script.is_file())
             arguments = popen.call_args.args[0]
-            self.assertEqual(arguments[:2], ['powershell', '-NoProfile'])
+            self.assertEqual(arguments[0], sys.executable)
             self.assertIn(str(script), arguments)
+            flags = popen.call_args.kwargs['creationflags']
+            self.assertEqual(flags, getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            self.assertFalse(flags & 0x00000008, 'DETACHED_PROCESS must not be used')
+
+    def test_folder_update_uses_a_batch_helper_and_restart_command(self):
+        with tempfile.TemporaryDirectory() as folder:
+            staged = {'kind': 'zip', 'path': Path(folder) / 'unpacked'}
+            staged['path'].mkdir()
+            with patch.dict(os.environ, {'LOCALAPPDATA': folder}), \
+                    patch('auto_update.os.urandom', return_value=b'\x00' * 5), \
+                    patch('auto_update.restart_command', return_value=[r'C:\game\E7GearAdvisor.exe']), \
+                    patch('auto_update.subprocess.Popen', side_effect=self.helper(folder)) as popen:
+                script = auto_update.apply(staged, {'supported': True, 'kind': 'zip',
+                                                    'target': r'C:\game\E7GearAdvisor'})
+            self.assertEqual(script.suffix, '.cmd')
+            self.assertEqual(popen.call_args.args[0], ['cmd', '/c', str(script)])
+            text = script.read_text('mbcs')
+            self.assertIn(r'C:\game\E7GearAdvisor.exe', text)
+
+    def test_helper_that_exits_immediately_is_reported(self):
+        with tempfile.TemporaryDirectory() as folder:
+            staged = {'kind': 'exe', 'path': Path(folder) / 'new.exe'}
+            staged['path'].write_bytes(b'MZ')
+            dead = FakeProcess(running=False)
+            with patch.dict(os.environ, {'LOCALAPPDATA': folder}), \
+                    patch('auto_update.subprocess.Popen', return_value=dead):
+                with self.assertRaisesRegex(RuntimeError, '更新助手未能启动'):
+                    auto_update.apply(staged, {'supported': True, 'kind': 'exe',
+                                               'target': r'C:\apps\E7GearAdvisor.exe'})
+            self.assertFalse(dead.killed)
 
     def test_unsupported_plan_refuses(self):
         with self.assertRaisesRegex(RuntimeError, '不支持'):
             auto_update.apply({'kind': 'exe', 'path': Path('x')}, {'supported': False, 'reason': '不支持'})
 
     def test_mismatched_artifact_is_refused_before_anything_changes(self):
-        # A ZIP cannot overwrite an .exe path; refuse instead of failing after exit.
         with self.assertRaisesRegex(RuntimeError, '不匹配'):
             auto_update.apply({'kind': 'zip', 'path': Path('unpacked')},
                               {'supported': True, 'kind': 'exe', 'target': 'C:/app/E7GearAdvisor.exe'})
@@ -210,19 +294,20 @@ class StageSelectionTests(unittest.TestCase):
 
 
 class HelperResilienceTests(unittest.TestCase):
-    def test_helper_logs_and_always_restarts(self):
+    def test_helper_logs_and_always_tries_to_restart(self):
         with tempfile.TemporaryDirectory() as folder:
-            script = Path(folder) / 'apply.ps1'
-            auto_update.write_helper(script, {'kind': 'exe', 'target': r'C:\a\E7GearAdvisor.exe',
-                                              'new': r'C:\t\new.exe'}, 3, [r'C:\a\E7GearAdvisor.exe'])
-            text = script.read_text('utf-8-sig')
+            with patch.dict(os.environ, {'LOCALAPPDATA': folder}):
+                script = Path(folder) / 'apply.py'
+                auto_update.write_exe_helper(script, r'C:\a\E7GearAdvisor.exe',
+                                             r'C:\t\new.exe', 3, 'r')
+            text = script.read_text('utf8')
         self.assertIn('update.log', text)
-        self.assertIn('function Log', text)
-        self.assertIn('replace failed', text)
-        self.assertIn('rolled back to the old exe', text)
-        self.assertIn('Log "restarted"', text)
-        # Restart happens after the try/catch, so a failed swap still relaunches.
-        self.assertGreater(text.index('Log "restarted"'), text.index('} catch {'))
+        self.assertIn("log('replace failed: '", text)
+        self.assertIn("log('rolled back to the old exe')", text)
+        self.assertIn("log('restarted')", text)
+        # The restart attempt is outside the swap try/except, so a failed swap
+        # still relaunches the old EXE.
+        self.assertGreater(text.index("log('restarted')"), text.index("log('replace failed: '"))
 
 
 if __name__ == '__main__':
