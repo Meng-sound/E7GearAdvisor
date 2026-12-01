@@ -212,6 +212,27 @@ class FakeProcess:
         self.running = False
 
 
+class ConfigTests(unittest.TestCase):
+    def app(self, folder):
+        return type('App', (), {'user_dir': Path(folder)})()
+
+    def test_roundtrip(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app = self.app(folder)
+            self.assertEqual(auto_update.read_config(app), {})
+            auto_update.write_config(app, {'skipped_version': 'v1.2.3', 'startup_check': False})
+            self.assertEqual(auto_update.read_config(app),
+                             {'skipped_version': 'v1.2.3', 'startup_check': False})
+
+    def test_invalid_or_non_object_config_is_empty(self):
+        with tempfile.TemporaryDirectory() as folder:
+            app = self.app(folder)
+            (Path(folder) / 'software-update.json').write_text('not json', 'utf8')
+            self.assertEqual(auto_update.read_config(app), {})
+            (Path(folder) / 'software-update.json').write_text('[1,2]', 'utf8')
+            self.assertEqual(auto_update.read_config(app), {})
+
+
 class ApplyTests(unittest.TestCase):
     def helper(self, folder, run_id='0000000000'):
         def fake_popen(command, **kwargs):

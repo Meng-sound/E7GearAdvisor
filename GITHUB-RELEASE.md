@@ -4,7 +4,7 @@
 
 1. 将 `GitHub-Source` 目录内的文件上传到仓库根目录；开启隐藏文件显示以包含 `.github` 和 `.gitignore`。不要上传整个开发目录或个人 userdata。
 2. 运行测试。更改 `app_version.py` 的 VERSION 和 RELEASE_DATE 后，用 `tools/build_release.py` 构建到新目录。
-3. 打开仓库 Releases → Draft a new release，标签使用 `v1.0.7`，标题 `v1.0.7`。更新器默认只看公开正式版，请勿勾选 Pre-release（测试版可勾选，但不会推送）。
+3. 打开仓库 Releases → Draft a new release，标签使用 `v1.0.8`，标题 `v1.0.8`。更新器默认只看公开正式版，请勿勾选 Pre-release（测试版可勾选，但不会推送）。
 4. 上传 `E7GearAdvisor-Windows.zip`、`E7GearAdvisor-Source.zip`、`E7GearAdvisor.exe` 和 `SHA256SUMS.txt`：
    - 文件夹版使用 Windows ZIP；
    - 单文件版更新必须能下载 `E7GearAdvisor.exe`，否则只会提示更新却无法自动覆盖。

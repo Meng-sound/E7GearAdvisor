@@ -357,3 +357,16 @@ def apply(staged, plan_entry, process_id=None):
     if process.poll() is None:
         process.kill()
     raise RuntimeError('更新助手未能启动，已取消更新（未改动任何文件）。请查看 ' + str(log))
+
+
+def read_config(app):
+    try:
+        value = json.loads((app.user_dir / 'software-update.json').read_text('utf8'))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_config(app, config):
+    (app.user_dir / 'software-update.json').write_text(
+        json.dumps(config, ensure_ascii=False, indent=2), 'utf8')
